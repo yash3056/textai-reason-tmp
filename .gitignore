@@ -7,3 +7,4 @@ Suicide_Detection.csv
 .gitignore
 test_llama/*.jsonl
 *.json
+slm-reasoning-ft/*
