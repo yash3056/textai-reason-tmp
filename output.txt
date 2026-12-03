@@ -76,7 +76,8 @@ I'm going to do it eventually. I'm only 15 and I'm so fucked up that I know ther
 depression<|im_end|>
 
 ----------------------------------------------------------------------
-Tokenizing train dataset:   2%|▉                                                         | 2120/126438 [00:02<02:45, 749.15 examples/s][transformers] Token indices sequence length is longer than the specified maximum sequence length for this model (40210 > 8192). Running this sequence through the model will result in indexing errors
+Tokenizing train dataset:   2%|▉                                                         | 2120/126438 [00:02<02:45, 749.15 examples/s]
+[transformers] Token indices sequence length is longer than the specified maximum sequence length for this model (40210 > 8192). Running this sequence through the model will result in indexing errors
 Tokenizing train dataset: 100%|████████████████████████████████████████████████████████| 126438/126438 [02:38<00:00, 797.28 examples/s]
 Building labels for train dataset: 100%|██████████████████████████████████████████████| 126438/126438 [00:43<00:00, 2894.15 examples/s]
 Truncating train dataset: 100%|███████████████████████████████████████████████████████| 126438/126438 [00:38<00:00, 3326.01 examples/s]

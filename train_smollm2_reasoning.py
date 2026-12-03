@@ -1,7 +1,7 @@
 """
 train_smollm2_reasoning.py
 
-python train_slm.py --data reason.json --out ./smollm2-reasoning-ft --epochs 3 --batch-size 8
+python train_smollm2_reasoning.py --data reason.json --out ./smollm2-reasoning-ft --epochs 3 --batch-size 8
 
 Fine-tune SmolLM2-135M-Instruct to produce:
 
@@ -39,12 +39,13 @@ Usage:
         --data reason.json \
         --out ./smollm2-reasoning-ft
 
-Example:
+Example (compute-limited, subsample to 40k examples):
     python train_smollm2_reasoning.py \
         --data reason.json \
         --out ./ckpt \
-        --epochs 2 \
-        --batch-size 4
+        --epochs 3 \
+        --batch-size 4 \
+        --max-examples 40000
 """
 
 import argparse
@@ -206,7 +207,7 @@ def load_examples(path: str) -> list[dict]:
     return cleaned
 
 
-def build_dataset(raw: list[dict]) -> Dataset:
+def build_dataset(raw: list[dict], max_thinking_chars: int) -> Dataset:
     """
     Convert raw examples into TRL conversational prompt/completion format.
 
@@ -217,14 +218,27 @@ def build_dataset(raw: list[dict]) -> Dataset:
         assistant with <think> reasoning </think> + final label
 
     TRL will calculate loss only on the completion.
+
+    The 'thinking' field is hard-capped in length before assembly. Without
+    this, a rare very-long reasoning trace can push the tokenized sequence
+    past the trainer's max_length, which truncates from the end — silently
+    dropping the label, </think>, and the stop token from the training
+    target. Capping here guarantees those always survive.
     """
 
     records = []
+    num_truncated = 0
 
     for example in raw:
+        thinking = example["thinking"]
+
+        if len(thinking) > max_thinking_chars:
+            thinking = thinking[:max_thinking_chars].rstrip()
+            num_truncated += 1
+
         assistant_content = (
             f"<think>\n"
-            f"{example['thinking']}\n"
+            f"{thinking}\n"
             f"</think>\n\n"
             f"{example['label']}"
         )
@@ -248,6 +262,13 @@ def build_dataset(raw: list[dict]) -> Dataset:
                     }
                 ],
             }
+        )
+
+    if num_truncated > 0:
+        print(
+            f"[INFO] Truncated 'thinking' field on {num_truncated:,} "
+            f"example(s) to {max_thinking_chars:,} chars to guarantee "
+            "the label and stop token survive tokenization."
         )
 
     return Dataset.from_list(records)
@@ -311,6 +332,29 @@ def main():
         default=42,
     )
 
+    parser.add_argument(
+        "--max-examples",
+        type=int,
+        default=None,
+        help=(
+            "If set, randomly subsample the dataset down to this many "
+            "examples (after cleaning, before train/eval split). Useful "
+            "when compute budget doesn't allow training on the full set."
+        ),
+    )
+
+    parser.add_argument(
+        "--max-thinking-chars",
+        type=int,
+        default=4000,
+        help=(
+            "Hard cap on the length (in characters) of the 'thinking' "
+            "field. Prevents rare very-long reasoning traces from pushing "
+            "the tokenized sequence past --max-len, which would silently "
+            "truncate off the label and stop token during training."
+        ),
+    )
+
     args = parser.parse_args()
 
     # ---------------------------------------------------------
@@ -356,6 +400,14 @@ def main():
     # Right padding for causal LM training.
     tokenizer.padding_side = "right"
 
+    # Add <think> / </think> as dedicated special tokens rather than
+    # letting them be split into ordinary subword pieces.
+    special_tokens = {"additional_special_tokens": ["<think>", "</think>"]}
+    num_added = tokenizer.add_special_tokens(special_tokens)
+
+    if num_added > 0:
+        print(f"Added {num_added} new special tokens: <think>, </think>")
+
     # ---------------------------------------------------------
     # Model
     # ---------------------------------------------------------
@@ -366,6 +418,10 @@ def main():
         MODEL_ID,
         dtype=torch.bfloat16,
     )
+
+    # Resize embeddings to match the tokenizer if new tokens were added.
+    if num_added > 0:
+        model.resize_token_embeddings(len(tokenizer))
 
     # Gradient checkpointing and KV caching should not be used together.
     model.config.use_cache = False
@@ -380,7 +436,70 @@ def main():
 
     print(f"Loaded {len(raw):,} examples.")
 
-    dataset = build_dataset(raw)
+    if args.max_examples is not None and len(raw) > args.max_examples:
+        import random
+        from collections import defaultdict
+
+        rng = random.Random(args.seed)
+
+        by_label = defaultdict(list)
+        for example in raw:
+            by_label[example["label"]].append(example)
+
+        labels_present = sorted(by_label.keys())
+        per_label_target = args.max_examples // len(labels_present)
+
+        print(
+            f"\nBalancing subsample across {len(labels_present)} label(s): "
+            f"{labels_present}"
+        )
+        for label in labels_present:
+            print(f"  Available for '{label}': {len(by_label[label]):,}")
+
+        balanced = []
+        shortfall = 0
+
+        for label in labels_present:
+            pool = by_label[label]
+            take = min(per_label_target, len(pool))
+
+            if take < per_label_target:
+                shortfall += per_label_target - take
+                print(
+                    f"  [WARNING] '{label}' has only {len(pool):,} examples, "
+                    f"fewer than the {per_label_target:,} needed for an "
+                    "even split. Taking all available."
+                )
+
+            balanced.extend(rng.sample(pool, take))
+
+        # If one label came up short, backfill from whichever label(s)
+        # still have a surplus, so --max-examples is still honored overall
+        # even though the split may no longer be perfectly even.
+        if shortfall > 0:
+            used_ids = {id(ex) for ex in balanced}
+            leftover_pool = [
+                ex for label in labels_present
+                for ex in by_label[label]
+                if id(ex) not in used_ids
+            ]
+            rng.shuffle(leftover_pool)
+            balanced.extend(leftover_pool[:shortfall])
+
+        rng.shuffle(balanced)
+        raw = balanced
+
+        final_counts = defaultdict(int)
+        for ex in raw:
+            final_counts[ex["label"]] += 1
+
+        print(
+            f"Subsampled down to {len(raw):,} examples "
+            f"(--max-examples {args.max_examples:,}, seed {args.seed})."
+        )
+        print(f"  Final label counts: {dict(final_counts)}")
+
+    dataset = build_dataset(raw, max_thinking_chars=args.max_thinking_chars)
 
     if not 0 <= args.val_fraction < 1:
         raise ValueError(

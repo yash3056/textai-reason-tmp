@@ -8,3 +8,9 @@ Suicide_Detection.csv
 test_llama/*.jsonl
 *.json
 slm-reasoning-ft/*
+paper/test_llamafinal/test_llama/*.jsonl
+**.pt
+**bin
+**.pth
+**safetensors
+**.jinja
